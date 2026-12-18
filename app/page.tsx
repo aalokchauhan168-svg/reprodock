@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Bug,
   CheckCircle2,
@@ -31,10 +31,25 @@ interface BugItem {
   failCount: number;
 }
 
+interface AuditEntry {
+  _id?: string;
+  action?: string;
+  details?: string;
+  createdAt?: string;
+  label?: string;
+}
+
+const API_BASE =
+  process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000/api";
+
 function calcReproScore(b: BugItem) {
   const stepsPts = b.steps.trim().length >= 15 ? 25 : b.steps.trim() ? 12 : 0;
   const expActPts =
-    b.expected.trim() && b.actual.trim() ? 20 : b.expected.trim() || b.actual.trim() ? 10 : 0;
+    b.expected.trim() && b.actual.trim()
+      ? 20
+      : b.expected.trim() || b.actual.trim()
+      ? 10
+      : 0;
   const envPts = b.env.trim().length >= 5 ? 20 : 0;
   const shotPts = b.screenshotName.trim() ? 15 : 0;
   const verifyPts = b.passCount > 0 ? 20 : 0;
@@ -58,6 +73,23 @@ const INITIAL_BUGS: BugItem[] = [
   },
 ];
 
+function normalizeBug(raw: Record<string, unknown>, idx = 0): BugItem {
+  return {
+    id: String(raw._id || raw.id || `BUG-${101 + idx}`),
+    title: String(raw.title || ""),
+    steps: String(raw.steps || ""),
+    expected: String(raw.expected || ""),
+    actual: String(raw.actual || ""),
+    env: String(raw.env || "Windows 11 / Edge"),
+    screenshotName: String(raw.screenshotName || ""),
+    status: (raw.status as Status) || "Open",
+    priority: (raw.priority as Priority) || "Medium",
+    assignee: String(raw.assignee || "Unassigned"),
+    passCount: Number(raw.passCount || 0),
+    failCount: Number(raw.failCount || 0),
+  };
+}
+
 export default function ReproDockPage() {
   const [bugs, setBugs] = useState<BugItem[]>(INITIAL_BUGS);
   const [audit, setAudit] = useState<string[]>([
@@ -73,9 +105,59 @@ export default function ReproDockPage() {
   const [assignee, setAssignee] = useState("Unassigned");
   const [priority, setPriority] = useState<Priority>("Medium");
   const [screenshotName, setScreenshotName] = useState("");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [apiConnected, setApiConnected] = useState<boolean>(false);
+  const [loading, setLoading] = useState<boolean>(false);
 
-  const log = (msg: string) =>
-    setAudit((prev) => [`${new Date().toLocaleTimeString()} — ${msg}`, ...prev.slice(0, 14)]);
+  const pushLocalLog = useCallback((msg: string) => {
+    setAudit((prev) => [
+      `${new Date().toLocaleTimeString()} — ${msg}`,
+      ...prev.slice(0, 14),
+    ]);
+  }, []);
+
+  const loadFromBackend = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [bugsRes, auditRes] = await Promise.all([
+        fetch(`${API_BASE}/bugs`),
+        fetch(`${API_BASE}/bugs/audit`),
+      ]);
+      if (!bugsRes.ok) throw new Error(`Bugs API ${bugsRes.status}`);
+      const bugsData = await bugsRes.json();
+      if (Array.isArray(bugsData)) {
+        setBugs(bugsData.map((item, i) => normalizeBug(item, i)));
+      }
+      if (auditRes.ok) {
+        const logs: AuditEntry[] = await auditRes.json();
+        if (Array.isArray(logs) && logs.length > 0) {
+          setAudit(
+            logs.map((l) => {
+              const time = l.createdAt
+                ? new Date(l.createdAt).toLocaleTimeString()
+                : "";
+              return `${time ? `${time} — ` : ""}${l.action || ""}: ${
+                l.details || ""
+              }`;
+            })
+          );
+        }
+      }
+      setApiConnected(true);
+      setErrorMsg(null);
+    } catch {
+      setApiConnected(false);
+      setErrorMsg(
+        `Backend unreachable (${API_BASE}). Running in local preview mode.`
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadFromBackend();
+  }, [loadFromBackend]);
 
   const filtered = useMemo(
     () =>
@@ -89,25 +171,52 @@ export default function ReproDockPage() {
     [bugs, query, statusFilter]
   );
 
-  const addBug = (e: React.FormEvent) => {
+  const addBug = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) return;
-    const newBug: BugItem = {
-      id: `BUG-${100 + bugs.length + 1}`,
+    if (!title.trim()) {
+      setErrorMsg("Bug title is required (minimum 3 characters).");
+      return;
+    }
+    setErrorMsg(null);
+
+    const payload = {
       title: title.trim(),
-      steps,
-      expected,
-      actual,
-      env,
+      steps: steps.trim() || "1. Open app\n2. Reproduce issue",
+      expected: expected.trim() || "Expected behavior",
+      actual: actual.trim() || "Actual failure",
+      env: env.trim() || "Windows 11 / Edge",
       screenshotName,
-      status: "Open",
       priority,
-      assignee,
-      passCount: 0,
-      failCount: 0,
+      assignee: assignee.trim() || "Unassigned",
     };
-    setBugs((prev) => [newBug, ...prev]);
-    log(`Created ${newBug.id}: ${newBug.title}`);
+
+    try {
+      const res = await fetch(`${API_BASE}/bugs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data?.message || "Failed to create bug.");
+        return;
+      }
+      const created = normalizeBug(data, bugs.length);
+      setBugs((prev) => [created, ...prev]);
+      setApiConnected(true);
+      pushLocalLog(`Created ${created.id}: ${created.title}`);
+    } catch {
+      const fallbackBug: BugItem = {
+        id: `BUG-${100 + bugs.length + 1}`,
+        ...payload,
+        status: "Open",
+        passCount: 0,
+        failCount: 0,
+      };
+      setBugs((prev) => [fallbackBug, ...prev]);
+      pushLocalLog(`Created locally ${fallbackBug.id}: ${fallbackBug.title}`);
+    }
+
     setTitle("");
     setSteps("");
     setExpected("");
@@ -115,12 +224,31 @@ export default function ReproDockPage() {
     setScreenshotName("");
   };
 
-  const verifyBug = (id: string, passed: boolean) => {
+  const verifyBug = async (id: string, passed: boolean) => {
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`${API_BASE}/bugs/${id}/verify`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ passed }),
+      });
+      if (res.ok) {
+        const updated = normalizeBug(await res.json());
+        setBugs((prev) => prev.map((b) => (b.id === id ? updated : b)));
+        pushLocalLog(
+          `Verification ${passed ? "PASS" : "FAIL"} on ${id} -> ${updated.status}`
+        );
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+
     setBugs((prev) =>
       prev.map((b) => {
         if (b.id !== id) return b;
         const nextStatus: Status = passed ? "Verified" : "Reopened";
-        log(`Verification ${passed ? "PASS" : "FAIL"} on ${id} -> ${nextStatus}`);
+        pushLocalLog(`Verification ${passed ? "PASS" : "FAIL"} on ${id} -> ${nextStatus}`);
         return {
           ...b,
           status: nextStatus,
@@ -131,14 +259,36 @@ export default function ReproDockPage() {
     );
   };
 
-  const updateStatus = (id: string, status: Status) => {
+  const updateStatus = async (id: string, status: Status) => {
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`${API_BASE}/bugs/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      if (res.ok) {
+        const updated = normalizeBug(await res.json());
+        setBugs((prev) => prev.map((b) => (b.id === id ? updated : b)));
+        pushLocalLog(`Status updated: ${id} -> ${status}`);
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
     setBugs((prev) => prev.map((b) => (b.id === id ? { ...b, status } : b)));
-    log(`Status updated: ${id} -> ${status}`);
+    pushLocalLog(`Status updated: ${id} -> ${status}`);
   };
 
-  const deleteBug = (id: string) => {
+  const deleteBug = async (id: string) => {
+    setErrorMsg(null);
+    try {
+      await fetch(`${API_BASE}/bugs/${id}`, { method: "DELETE" });
+    } catch {
+      // Fallback below
+    }
     setBugs((prev) => prev.filter((b) => b.id !== id));
-    log(`Deleted ${id}`);
+    pushLocalLog(`Deleted ${id}`);
   };
 
   const avgScore = bugs.length
@@ -160,13 +310,23 @@ export default function ReproDockPage() {
             <History className="w-4 h-4" /> Audit Log ({audit.length})
           </div>
         </nav>
+        <div className="mt-auto text-xs text-slate-400">
+          API:{" "}
+          <span className={apiConnected ? "text-emerald-400" : "text-amber-300"}>
+            {loading ? "Syncing..." : apiConnected ? "MongoDB Live" : "Local Fallback"}
+          </span>
+        </div>
       </aside>
 
       <main className="flex-1 p-5 md:p-8 space-y-6 max-w-6xl mx-auto">
         <header className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1 className="text-2xl font-bold">Bug Reproduction & Fix Verification</h1>
-            <p className="text-sm text-slate-400">Frigga Cloud Assessment Console</p>
+            <h1 className="text-2xl font-bold">
+              Bug Reproduction & Fix Verification
+            </h1>
+            <p className="text-sm text-slate-400">
+              Frigga Cloud Assessment Console
+            </p>
           </div>
           <div className="flex gap-3 text-sm">
             <div className="bg-[#0f1a30] border border-slate-800 px-4 py-2 rounded-xl">
@@ -180,6 +340,12 @@ export default function ReproDockPage() {
             </div>
           </div>
         </header>
+
+        {errorMsg && (
+          <div className="bg-amber-500/15 border border-amber-500/40 text-amber-200 text-sm px-4 py-2.5 rounded-xl">
+            {errorMsg}
+          </div>
+        )}
 
         <form
           onSubmit={addBug}
@@ -230,7 +396,9 @@ export default function ReproDockPage() {
               type="file"
               accept="image/*"
               className="text-xs text-slate-400 flex-1"
-              onChange={(e) => setScreenshotName(e.target.files?.[0]?.name || "")}
+              onChange={(e) =>
+                setScreenshotName(e.target.files?.[0]?.name || "")
+              }
             />
           </div>
           <textarea
@@ -283,7 +451,9 @@ export default function ReproDockPage() {
                 <div className="space-y-1">
                   <div className="flex items-center gap-2 flex-wrap">
                     <Bug className="w-4 h-4 text-sky-400" />
-                    <span className="text-xs font-mono text-sky-300">{b.id}</span>
+                    <span className="text-xs font-mono text-sky-300">
+                      {b.id}
+                    </span>
                     <h2 className="font-semibold">{b.title}</h2>
                     <span className="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-200">
                       Score: {score}/100
@@ -299,7 +469,9 @@ export default function ReproDockPage() {
                   <select
                     className="bg-[#070d1a] border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
                     value={b.status}
-                    onChange={(e) => updateStatus(b.id, e.target.value as Status)}
+                    onChange={(e) =>
+                      updateStatus(b.id, e.target.value as Status)
+                    }
                   >
                     <option>Open</option>
                     <option>Investigating</option>
@@ -333,7 +505,9 @@ export default function ReproDockPage() {
         </div>
 
         <section className="bg-[#0f1a30] border border-slate-800 rounded-2xl p-4">
-          <h3 className="text-sm font-semibold mb-2">Activity & Audit History</h3>
+          <h3 className="text-sm font-semibold mb-2">
+            Activity & Audit History
+          </h3>
           <ul className="text-xs text-slate-400 space-y-1">
             {audit.map((item, i) => (
               <li key={i}>{item}</li>
